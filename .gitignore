@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# SQLite databases
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Environment files
+.env
+.env.*
+
+# Distribution
+*.egg-info/
+dist/
+build/
+
+# macOS
+.DS_Store
+
+# This script (no need to commit it)
+push_to_github.command

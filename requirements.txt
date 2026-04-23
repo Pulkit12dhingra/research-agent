@@ -1,0 +1,11 @@
+# Core async HTTP
+aiohttp>=3.9.0
+
+# LangChain + Ollama
+langchain-core>=0.2.0
+langchain-ollama>=0.1.0
+
+# Numerical / embeddings
+numpy>=1.26.0
+
+# Python 3.10+ required (for `X | Y` union type hints)
