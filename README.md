@@ -19,11 +19,11 @@ User Question
 │  [LangChain + ChatOllama]                               │
 │   Step 1 ── extract_topics_chain  → search keywords     │
 │                                                         │
-│  [asyncio.gather — all run in parallel]                 │
-│   Step 2 ──┬── fetch_agent     ── ASYNCIO               │
-│            ├── memory_agent    ── THREADING             │
-│            ├── analysis_agent  ── SUBPROCESS            │
+│  [Concurrent stages]                                    │
+│   Step 2 ── fetch_agent     ── ASYNCIO                  │
+│   Step 3 ──┬── analysis_agent  ── SUBPROCESS             │
 │            └── embedding_agent ── PROCESS POOL          │
+│   Memory reads/writes ───────── THREADING               │
 │                                                         │
 │  [LangChain + ChatOllama]                               │
 │   Step 3 ── synthesis_chain → final answer              │
@@ -60,12 +60,13 @@ results = await asyncio.gather(
 
 **Why:** `sqlite3` is a synchronous library with no async API. Calling `conn.execute()` directly inside an async function **blocks the entire event loop**, freezing all other agents during the disk write.
 
-`loop.run_in_executor(ThreadPoolExecutor)` wraps the blocking call in a Future the event loop can await without freezing.
+`loop.run_in_executor(ThreadPoolExecutor)` wraps the blocking call in a Future the event loop can await without freezing. State is copied into an immutable snapshot before it is queued, and SQLite replaces the session snapshot in a transaction. A single-worker executor preserves write order. Background writes are tracked and flushed on normal CLI shutdown, including Ctrl-C.
 
 ```python
 async def save_state(state):
-    loop = asyncio.get_event_loop()
-    await loop.run_in_executor(_db_executor, _save_state_sync, state, db_path)
+    snapshot = snapshot_state(state)  # copy mutable state before queueing
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(_db_executor, _save_state_sync, snapshot, db_path)
 ```
 
 **Memory architecture:**
@@ -119,9 +120,9 @@ Turn 1  Turn 2  Turn 3  Turn 4  Turn 5  Turn 6
                             summary + [Turn 4, Turn 5, Turn 6]
 ```
 
-- After `N` messages (default 6), older messages are compressed into a rolling summary via an async LLM call
+- After `N` messages (default 6), older messages are compressed into a rolling summary via an async LLM call before the turn completes
 - The most recent `K` messages (default 3) are always kept verbatim
-- The summary is then synced to SQLite via the thread agent (fire-and-forget)
+- The compacted state is snapshotted and queued for SQLite persistence on the thread executor; pending writes are flushed when the CLI exits
 
 ---
 
@@ -200,7 +201,7 @@ python -m pytest -q
 python -m compileall -q .
 ```
 
-The tests cover embedding determinism, subprocess analysis aggregation, and session-history restoration. They do not require a running Ollama server or live external APIs.
+The tests cover embedding determinism (including the process-pool boundary), subprocess analysis aggregation, session-history restoration, and SQLite persistence after history compaction and during shutdown. They do not require a running Ollama server or live external APIs.
 
 ---
 
