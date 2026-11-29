@@ -27,6 +27,7 @@
 """
 
 import asyncio
+import hashlib
 from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
@@ -55,9 +56,10 @@ def _compute_embeddings(texts: list[str]) -> list[list[float]]:
         vec = np.zeros(dim, dtype=np.float32)
         words = text.lower().split()
         for i, word in enumerate(words[:dim]):
-            # Deterministic pseudo-random projection
-            h = hash(word) % (10 ** 6)
-            vec[i % dim] += (h / 10 ** 6) - 0.5
+            # Stable pseudo-random projection across interpreter processes.
+            digest = hashlib.blake2b(word.encode("utf-8"), digest_size=8).digest()
+            h = int.from_bytes(digest, byteorder="big") % 1_000_000
+            vec[i % dim] += (h / 1_000_000) - 0.5
 
         # L2 normalise
         norm = np.linalg.norm(vec) + 1e-8

@@ -93,6 +93,11 @@ class ResearchPipeline:
         print(f"  Session: {state.session_id}")
         print(f"{'═'*60}")
 
+        # Restore persisted history before appending this turn. Loading after
+        # appending would overwrite and silently discard the current user message.
+        if not state.messages and not state.summary:
+            await load_state(state.session_id, state)
+
         # ── Record user message ───────────────────────────────────────────────
         state.messages.append(Message(role="user", content=question))
 
@@ -114,15 +119,7 @@ class ResearchPipeline:
         print(f"\n[Step 2] Launching all agents in parallel...")
         t2 = time.time()
 
-        (articles, analysis, embeddings, _) = await asyncio.gather(
-            run_fetch_agents(primary_topic),
-            # Analysis uses previously cached articles if fetch hasn't finished yet;
-            # in practice gather waits for all, so we pass a placeholder and
-            # re-run after articles arrive. For clarity we run it after.
-            _noop_analysis(),                       # placeholder — see Step 2b
-            _noop_embeddings(),                     # placeholder — see Step 2b
-            load_state(state.session_id, state),    # restore long-term memory
-        )
+        articles = await run_fetch_agents(primary_topic)
 
         # ── Step 2b: Analysis + Embedding now that we have fresh articles ─────
         print(f"\n[Step 2b] Running analysis + embedding on fetched articles...")
@@ -187,16 +184,6 @@ class ResearchPipeline:
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
-
-async def _noop_analysis():
-    """Placeholder coroutine used in the first gather() call."""
-    return None
-
-
-async def _noop_embeddings():
-    """Placeholder coroutine used in the first gather() call."""
-    return []
-
 
 def _format_context(articles) -> str:
     """Format retrieved articles into a readable context block."""

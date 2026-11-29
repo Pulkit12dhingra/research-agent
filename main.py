@@ -9,14 +9,6 @@ Usage:
 
 import argparse
 import asyncio
-import multiprocessing
-import sys
-
-# Must be set before any ProcessPoolExecutor is created.
-# "fork" is faster on Linux/macOS; "spawn" is required on Windows.
-if sys.platform != "win32":
-    multiprocessing.set_start_method("fork", force=True)
-
 
 async def _chat_loop(session_id: str | None) -> None:
     """Interactive multi-turn conversation loop."""

@@ -96,7 +96,7 @@ stdout, _ = await asyncio.wait_for(proc.communicate(input=payload), timeout=15)
 
 **Why:** Embedding generation is CPU-bound — matrix multiplications peg the CPU. Python's GIL means threads can only take turns on one core for CPU work.
 
-`ProcessPoolExecutor` spawns separate Python interpreters, each with their own GIL. The numpy math runs on a real separate core, in parallel with the event loop.
+`ProcessPoolExecutor` runs CPU work in separate Python processes. The platform's safe default multiprocessing start method is retained (not forcibly changed to `fork`), which avoids unsafe fork-after-thread initialization on macOS. The demo's hash-based vectors use a stable digest so the same text produces the same vector across process runs.
 
 ```python
 with ProcessPoolExecutor(max_workers=2) as pool:
@@ -187,6 +187,20 @@ source .venv/bin/activate        # Windows: .venv\Scripts\activate
 # Install dependencies
 pip install -r requirements.txt
 ```
+
+---
+
+## Tests
+
+Run the deterministic unit and regression tests with:
+
+```bash
+python -m pip install -r requirements.txt pytest
+python -m pytest -q
+python -m compileall -q .
+```
+
+The tests cover embedding determinism, subprocess analysis aggregation, and session-history restoration. They do not require a running Ollama server or live external APIs.
 
 ---
 
