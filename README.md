@@ -17,19 +17,21 @@ User Question
 │                   orchestrator/pipeline.py              │
 │                                                         │
 │  [LangChain + ChatOllama]                               │
-│   Step 1 ── extract_topics_chain  → search keywords     │
+│   Step 1 ── research planner → up to 3 search queries   │
 │                                                         │
-│  [Concurrent stages]                                    │
-│   Step 2 ── fetch_agent     ── ASYNCIO                  │
+│  [Concurrent retrieval + processing]                   │
+│   Step 2 ── fetch fan-out ── ASYNCIO                    │
 │   Step 3 ──┬── analysis_agent  ── SUBPROCESS             │
 │            └── embedding_agent ── PROCESS POOL          │
-│   Memory reads/writes ───────── THREADING               │
 │                                                         │
-│  [LangChain + ChatOllama]                               │
-│   Step 3 ── synthesis_chain → final answer              │
+│  [Grounded answer + evidence review]                    │
+│   Step 4 ── synthesis_chain → inline [S1] citations      │
+│   Step 5 ── deterministic ID + coverage audit           │
+│   Step 6 ── LLM-assisted claim support review            │
+│            └── attach source bibliography                │
 │                                                         │
 │  [Background tasks — fire-and-forget]                   │
-│   Step 4 ──┬── token_optimizer  (async, every N turns)  │
+│   Step 7 ──┬── token_optimizer  (async, when needed)    │
 │            └── memory save      (thread, non-blocking)  │
 └─────────────────────────────────────────────────────────┘
       │
@@ -43,7 +45,7 @@ User Question
 
 ### 1. asyncio — `agents/async_fetch/fetch_agent.py`
 
-**Why:** Fetching from Wikipedia and HackerNews is pure network I/O. The CPU sits idle while waiting for bytes. `asyncio.gather()` fires all three requests simultaneously; total time = slowest source, not the sum.
+**Why:** The topic planner produces up to three distinct search queries. The orchestrator fans those queries out concurrently; each query then fetches Wikipedia summary, Wikipedia search, and HackerNews in parallel. `asyncio.gather()` overlaps the network I/O, and results are deduplicated by URL while retaining the strongest relevance score.
 
 **Why not threads:** `aiohttp` already speaks async natively. Using threads for async-capable I/O adds thread overhead with zero benefit.
 
@@ -75,6 +77,8 @@ async def save_state(state):
 |---|---|---|
 | Short-term | `ConversationState` in RAM | Instant, every turn |
 | Long-term | SQLite on disk | Fire-and-forget thread write |
+
+SQLite persists the conversation summary, messages, and fetched articles. Embedding vectors are recomputed from the restored or newly fetched articles rather than stored in the database.
 
 ### 3a. subprocess — `agents/subprocess_analysis/`
 
@@ -201,7 +205,7 @@ python -m pytest -q
 python -m compileall -q .
 ```
 
-The tests cover embedding determinism (including the process-pool boundary), subprocess analysis aggregation, session-history restoration, and SQLite persistence after history compaction and during shutdown. They do not require a running Ollama server or live external APIs.
+The tests cover embedding determinism (including the process-pool boundary), subprocess analysis aggregation, session-history restoration, multi-query fan-out and URL deduplication, and SQLite persistence after history compaction and during shutdown. They do not require a running Ollama server or live external APIs.
 
 ---
 
@@ -263,3 +267,14 @@ All knobs are in `core/config.py`:
 | Isolated / sandboxed code execution | `subprocess` |
 | CPU-bound work (numpy, model inference) | `ProcessPoolExecutor` |
 | Background task (non-blocking) | `asyncio.create_task()` |
+
+
+## Citation and Evidence Checks
+
+The synthesis stage receives retrieved articles with stable source IDs (`[S1]`, `[S2]`, etc.) and is instructed to cite factual claims inline using only those IDs. The final response includes a bibliography containing the exact retrieved article titles, source names, and URLs.
+
+A deterministic citation audit checks that referenced IDs exist in the current source set and flags substantive answer sentences without citations or with unknown IDs. This validates citation-reference integrity and coverage only; it does **not** prove semantic entailment between a claim and its cited article.
+
+A second LLM-assisted review pass splits the answer into factual claims and labels each as **supported**, **unsupported**, or **uncertain** against the retrieved source text. A supported assessment must include a verbatim evidence excerpt; the parser checks that the excerpt occurs in one of the cited source texts and downgrades the assessment to uncertain if the source ID or exact excerpt is missing or invalid. This checks quote provenance, not semantic entailment: a real excerpt may still fail to support the full claim. If the review call fails or returns malformed output, the answer clearly reports that the review is unavailable. This pass uses the same local model as synthesis, so it is a review signal, not independent fact-checking; the model can still miss contradictions or overstate support.
+
+The deterministic citation and claim-review parsers are covered by offline unit tests and do not require Ollama or live external APIs. The end-to-end review pass does require a working Ollama model and adds one additional model inference.

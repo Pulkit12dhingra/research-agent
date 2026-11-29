@@ -23,6 +23,7 @@ class Config:
     # ── Fetch Agents ─────────────────────────────────────────────────────────
     fetch_timeout_seconds: int = 8  # per-source HTTP timeout
     max_articles_per_source: int = 3
+    max_research_topics: int = 3  # parallel search queries planned by the LLM
 
     # ── Subprocess Analysis ───────────────────────────────────────────────────
     subprocess_timeout_seconds: int = 15  # hard kill after this
