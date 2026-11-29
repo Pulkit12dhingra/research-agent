@@ -24,3 +24,12 @@ def test_similarity_and_retrieval_order():
     vectors = [[0.0, 1.0], [1.0, 0.0], [-1.0, 0.0]]
     assert cosine_similarity(query, vectors[1]) == 1.0
     assert find_most_relevant(query, vectors, top_k=2) == [1, 0]
+
+
+def test_process_pool_embeddings_match_in_process_vectors():
+    import asyncio
+
+    from utils.embeddings import generate_embeddings
+
+    texts = ["stable embeddings across process boundaries", "research agent"]
+    assert asyncio.run(generate_embeddings(texts)) == _compute_embeddings(texts)
