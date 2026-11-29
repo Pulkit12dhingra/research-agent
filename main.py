@@ -9,19 +9,12 @@ Usage:
 
 import argparse
 import asyncio
-import multiprocessing
-import sys
-
-# Must be set before any ProcessPoolExecutor is created.
-# "fork" is faster on Linux/macOS; "spawn" is required on Windows.
-if sys.platform != "win32":
-    multiprocessing.set_start_method("fork", force=True)
 
 
 async def _chat_loop(session_id: str | None) -> None:
     """Interactive multi-turn conversation loop."""
     import core.state as state_store
-    from agents.threaded_memory.memory_agent import init_db
+    from agents.threaded_memory.memory_agent import flush_pending_saves, init_db
     from orchestrator.pipeline import ResearchPipeline
 
     # Initialise DB schema (runs once, fast)
@@ -36,21 +29,24 @@ async def _chat_loop(session_id: str | None) -> None:
     print("  Type your question, or 'quit' / Ctrl-C to exit.")
     print("═" * 60 + "\n")
 
-    while True:
-        try:
-            question = input("You: ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print("\n\nExiting — bye!")
-            break
+    try:
+        while True:
+            try:
+                question = input("You: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\n\nExiting — bye!")
+                break
 
-        if not question:
-            continue
-        if question.lower() in {"quit", "exit", "q"}:
-            print("Bye!")
-            break
+            if not question:
+                continue
+            if question.lower() in {"quit", "exit", "q"}:
+                print("Bye!")
+                break
 
-        answer = await pipeline.run(question, state)
-        print(f"\nAssistant:\n{answer}\n")
+            answer = await pipeline.run(question, state)
+            print(f"\nAssistant:\n{answer}\n")
+    finally:
+        await flush_pending_saves()
 
 
 async def _demo_run() -> None:
@@ -59,7 +55,7 @@ async def _demo_run() -> None:
     including token optimization on the 3rd turn.
     """
     import core.state as state_store
-    from agents.threaded_memory.memory_agent import init_db
+    from agents.threaded_memory.memory_agent import flush_pending_saves, init_db
     from core.config import config
     from orchestrator.pipeline import ResearchPipeline
 
@@ -78,18 +74,22 @@ async def _demo_run() -> None:
     ]
 
     for i, q in enumerate(questions, 1):
-        print(f"\n{'#'*60}")
+        print(f"\n{'#' * 60}")
         print(f"  TURN {i}: {q}")
-        print(f"{'#'*60}")
+        print(f"{'#' * 60}")
         answer = await pipeline.run(q, state)
         print(f"\nAssistant:\n{answer}\n")
         # Small pause so background tasks (DB sync, token opt) can run
         await asyncio.sleep(0.5)
 
+    await flush_pending_saves()
+
     print("\n" + "═" * 60)
     print("  DEMO COMPLETE")
     print(f"  Total messages in state: {len(state.messages)}")
-    print(f"  Rolling summary: {state.summary[:200] if state.summary else '(none yet)'}")
+    print(
+        f"  Rolling summary: {state.summary[:200] if state.summary else '(none yet)'}"
+    )
     print("═" * 60)
 
 

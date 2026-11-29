@@ -25,22 +25,25 @@
 """
 
 import asyncio
-import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from typing import Any
 
 from core.config import config
 from core.models import Article, ConversationState, Message
 
 # One shared executor for all DB operations in the process.
+# A single worker preserves the order of queued snapshots for a session.
 _db_executor = ThreadPoolExecutor(
-    max_workers=config.max_thread_workers,
+    max_workers=1,
     thread_name_prefix="memory-agent",
 )
+_pending_saves: set[asyncio.Task] = set()
 
 
 # ── Synchronous DB helpers (run INSIDE threads, never on event loop) ─────────
+
 
 def _init_db(db_path: str) -> None:
     """Create tables if they don't exist. Called once at startup."""
@@ -76,48 +79,73 @@ def _init_db(db_path: str) -> None:
     conn.close()
 
 
-def _save_state_sync(state: ConversationState, db_path: str) -> None:
-    """
-    Persist the full ConversationState to SQLite.
-    This is the SYNC function that runs in a worker thread.
-    """
+def _snapshot_state(state: ConversationState) -> dict[str, Any]:
+    """Copy mutable conversation state before handing work to a thread."""
+    return {
+        "session_id": state.session_id,
+        "summary": state.summary,
+        "messages": [
+            (message.role, message.content, message.timestamp.isoformat())
+            for message in state.messages
+        ],
+        "articles": [
+            (
+                article.source,
+                article.title,
+                article.content,
+                article.url,
+                article.relevance,
+            )
+            for article in state.articles
+        ],
+    }
+
+
+def _save_state_sync(snapshot: dict[str, Any], db_path: str) -> None:
+    """Persist a consistent full snapshot in one SQLite transaction."""
     conn = sqlite3.connect(db_path)
     try:
-        # Upsert session summary
-        conn.execute("""
+        session_id = snapshot["session_id"]
+        conn.execute(
+            """
             INSERT INTO sessions (session_id, summary, updated_at)
             VALUES (?, ?, ?)
             ON CONFLICT(session_id) DO UPDATE SET
-                summary    = excluded.summary,
+                summary = excluded.summary,
                 updated_at = excluded.updated_at
-        """, (state.session_id, state.summary, datetime.now().isoformat()))
+        """,
+            (session_id, snapshot["summary"], datetime.now().isoformat()),
+        )
 
-        # Save all messages (append-only — skip already persisted ones)
-        existing = conn.execute(
-            "SELECT COUNT(*) FROM messages WHERE session_id = ?",
-            (state.session_id,),
-        ).fetchone()[0]
-
-        new_messages = state.messages[existing:]
-        conn.executemany("""
+        # Replace the session's message snapshot. This also handles history
+        # compaction, where the in-memory list intentionally becomes shorter.
+        conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+        conn.executemany(
+            """
             INSERT INTO messages (session_id, role, content, timestamp)
             VALUES (?, ?, ?, ?)
-        """, [
-            (state.session_id, m.role, m.content, m.timestamp.isoformat())
-            for m in new_messages
-        ])
+        """,
+            [
+                (session_id, role, content, timestamp)
+                for role, content, timestamp in snapshot["messages"]
+            ],
+        )
 
-        # Save articles (replace all for this session)
-        conn.execute("DELETE FROM articles WHERE session_id = ?", (state.session_id,))
-        conn.executemany("""
+        conn.execute("DELETE FROM articles WHERE session_id = ?", (session_id,))
+        conn.executemany(
+            """
             INSERT INTO articles (session_id, source, title, content, url, relevance)
             VALUES (?, ?, ?, ?, ?, ?)
-        """, [
-            (state.session_id, a.source, a.title, a.content, a.url, a.relevance)
-            for a in state.articles
-        ])
-
+        """,
+            [
+                (session_id, source, title, content, url, relevance)
+                for source, title, content, url, relevance in snapshot["articles"]
+            ],
+        )
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -136,12 +164,14 @@ def _load_state_sync(session_id: str, db_path: str) -> dict | None:
             return None
 
         messages = conn.execute(
-            "SELECT role, content, timestamp FROM messages WHERE session_id = ? ORDER BY id",
+            "SELECT role, content, timestamp FROM messages "
+            "WHERE session_id = ? ORDER BY id",
             (session_id,),
         ).fetchall()
 
         articles = conn.execute(
-            "SELECT source, title, content, url, relevance FROM articles WHERE session_id = ?",
+            "SELECT source, title, content, url, relevance FROM articles "
+            "WHERE session_id = ?",
             (session_id,),
         ).fetchall()
 
@@ -161,29 +191,47 @@ def _load_state_sync(session_id: str, db_path: str) -> dict | None:
 
 # ── Public async interface (called from the orchestrator) ─────────────────────
 
+
 async def init_db() -> None:
     """Initialise the database schema (called once at startup)."""
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     await loop.run_in_executor(_db_executor, _init_db, config.db_path)
     print(f"  [THREAD] memory_agent → DB initialised at '{config.db_path}'")
 
 
+async def _persist_snapshot(snapshot: dict[str, Any]) -> None:
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(_db_executor, _save_state_sync, snapshot, config.db_path)
+    print(
+        f"  [THREAD] memory_agent → synced session '{snapshot['session_id']}' "
+        f"({len(snapshot['messages'])} msgs, {len(snapshot['articles'])} articles)"
+    )
+
+
 async def save_state(state: ConversationState) -> None:
-    """
-    Fire-and-forget state sync to SQLite.
+    """Persist a stable snapshot without blocking the event loop."""
+    await _persist_snapshot(_snapshot_state(state))
 
-    Uses asyncio.create_task() so the caller doesn't wait for the write.
-    The write runs in a thread — the event loop stays unblocked.
-    """
-    loop = asyncio.get_event_loop()
 
-    async def _do_save():
-        await loop.run_in_executor(_db_executor, _save_state_sync, state, config.db_path)
-        print(f"  [THREAD] memory_agent → synced session '{state.session_id}' "
-              f"({len(state.messages)} msgs, {len(state.articles)} articles)")
+def _on_save_done(task: asyncio.Task) -> None:
+    _pending_saves.discard(task)
+    if not task.cancelled() and task.exception() is not None:
+        print(f"  [THREAD] memory_agent → background save failed: {task.exception()}")
 
-    # Non-blocking: create a background task and return immediately
-    asyncio.create_task(_do_save())
+
+def schedule_save_state(state: ConversationState) -> asyncio.Task:
+    """Schedule and track a background save so shutdown can flush it."""
+    # Snapshot synchronously so later mutations cannot leak into this save.
+    task = asyncio.create_task(_persist_snapshot(_snapshot_state(state)))
+    _pending_saves.add(task)
+    task.add_done_callback(_on_save_done)
+    return task
+
+
+async def flush_pending_saves() -> None:
+    """Wait for all scheduled persistence operations to finish."""
+    while _pending_saves:
+        await asyncio.gather(*tuple(_pending_saves))
 
 
 async def load_state(session_id: str, state: ConversationState) -> None:
@@ -191,7 +239,7 @@ async def load_state(session_id: str, state: ConversationState) -> None:
     Restore a session from long-term storage into the in-memory state object.
     Used when a user reconnects with a known session_id.
     """
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
     data = await loop.run_in_executor(
         _db_executor, _load_state_sync, session_id, config.db_path
     )
@@ -209,5 +257,7 @@ async def load_state(session_id: str, state: ConversationState) -> None:
         for m in data["messages"]
     ]
     state.articles = [Article.from_dict(a) for a in data["articles"]]
-    print(f"  [THREAD] memory_agent → restored '{session_id}' "
-          f"({len(state.messages)} msgs)")
+    print(
+        f"  [THREAD] memory_agent → restored '{session_id}' "
+        f"({len(state.messages)} msgs)"
+    )

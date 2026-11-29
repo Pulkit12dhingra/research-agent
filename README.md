@@ -17,19 +17,21 @@ User Question
 │                   orchestrator/pipeline.py              │
 │                                                         │
 │  [LangChain + ChatOllama]                               │
-│   Step 1 ── extract_topics_chain  → search keywords     │
+│   Step 1 ── research planner → up to 3 search queries   │
 │                                                         │
-│  [asyncio.gather — all run in parallel]                 │
-│   Step 2 ──┬── fetch_agent     ── ASYNCIO               │
-│            ├── memory_agent    ── THREADING             │
-│            ├── analysis_agent  ── SUBPROCESS            │
+│  [Concurrent retrieval + processing]                   │
+│   Step 2 ── fetch fan-out ── ASYNCIO                    │
+│   Step 3 ──┬── analysis_agent  ── SUBPROCESS             │
 │            └── embedding_agent ── PROCESS POOL          │
 │                                                         │
-│  [LangChain + ChatOllama]                               │
-│   Step 3 ── synthesis_chain → final answer              │
+│  [Grounded answer + evidence review]                    │
+│   Step 4 ── synthesis_chain → inline [S1] citations      │
+│   Step 5 ── deterministic ID + coverage audit           │
+│   Step 6 ── LLM-assisted claim support review            │
+│            └── attach source bibliography                │
 │                                                         │
 │  [Background tasks — fire-and-forget]                   │
-│   Step 4 ──┬── token_optimizer  (async, every N turns)  │
+│   Step 7 ──┬── token_optimizer  (async, when needed)    │
 │            └── memory save      (thread, non-blocking)  │
 └─────────────────────────────────────────────────────────┘
       │
@@ -43,7 +45,7 @@ User Question
 
 ### 1. asyncio — `agents/async_fetch/fetch_agent.py`
 
-**Why:** Fetching from Wikipedia and HackerNews is pure network I/O. The CPU sits idle while waiting for bytes. `asyncio.gather()` fires all three requests simultaneously; total time = slowest source, not the sum.
+**Why:** The topic planner produces up to three distinct search queries. The orchestrator fans those queries out concurrently; each query then fetches Wikipedia summary, Wikipedia search, and HackerNews in parallel. `asyncio.gather()` overlaps the network I/O, and results are deduplicated by URL while retaining the strongest relevance score.
 
 **Why not threads:** `aiohttp` already speaks async natively. Using threads for async-capable I/O adds thread overhead with zero benefit.
 
@@ -60,12 +62,13 @@ results = await asyncio.gather(
 
 **Why:** `sqlite3` is a synchronous library with no async API. Calling `conn.execute()` directly inside an async function **blocks the entire event loop**, freezing all other agents during the disk write.
 
-`loop.run_in_executor(ThreadPoolExecutor)` wraps the blocking call in a Future the event loop can await without freezing.
+`loop.run_in_executor(ThreadPoolExecutor)` wraps the blocking call in a Future the event loop can await without freezing. State is copied into an immutable snapshot before it is queued, and SQLite replaces the session snapshot in a transaction. A single-worker executor preserves write order. Background writes are tracked and flushed on normal CLI shutdown, including Ctrl-C.
 
 ```python
 async def save_state(state):
-    loop = asyncio.get_event_loop()
-    await loop.run_in_executor(_db_executor, _save_state_sync, state, db_path)
+    snapshot = snapshot_state(state)  # copy mutable state before queueing
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(_db_executor, _save_state_sync, snapshot, db_path)
 ```
 
 **Memory architecture:**
@@ -74,6 +77,8 @@ async def save_state(state):
 |---|---|---|
 | Short-term | `ConversationState` in RAM | Instant, every turn |
 | Long-term | SQLite on disk | Fire-and-forget thread write |
+
+SQLite persists the conversation summary, messages, and fetched articles. Embedding vectors are recomputed from the restored or newly fetched articles rather than stored in the database.
 
 ### 3a. subprocess — `agents/subprocess_analysis/`
 
@@ -96,7 +101,7 @@ stdout, _ = await asyncio.wait_for(proc.communicate(input=payload), timeout=15)
 
 **Why:** Embedding generation is CPU-bound — matrix multiplications peg the CPU. Python's GIL means threads can only take turns on one core for CPU work.
 
-`ProcessPoolExecutor` spawns separate Python interpreters, each with their own GIL. The numpy math runs on a real separate core, in parallel with the event loop.
+`ProcessPoolExecutor` runs CPU work in separate Python processes. The platform's safe default multiprocessing start method is retained (not forcibly changed to `fork`), which avoids unsafe fork-after-thread initialization on macOS. The demo's hash-based vectors use a stable digest so the same text produces the same vector across process runs.
 
 ```python
 with ProcessPoolExecutor(max_workers=2) as pool:
@@ -119,9 +124,9 @@ Turn 1  Turn 2  Turn 3  Turn 4  Turn 5  Turn 6
                             summary + [Turn 4, Turn 5, Turn 6]
 ```
 
-- After `N` messages (default 6), older messages are compressed into a rolling summary via an async LLM call
+- After `N` messages (default 6), older messages are compressed into a rolling summary via an async LLM call before the turn completes
 - The most recent `K` messages (default 3) are always kept verbatim
-- The summary is then synced to SQLite via the thread agent (fire-and-forget)
+- The compacted state is snapshotted and queued for SQLite persistence on the thread executor; pending writes are flushed when the CLI exits
 
 ---
 
@@ -190,6 +195,20 @@ pip install -r requirements.txt
 
 ---
 
+## Tests
+
+Run the deterministic unit and regression tests with:
+
+```bash
+python -m pip install -r requirements.txt pytest
+python -m pytest -q
+python -m compileall -q .
+```
+
+The tests cover embedding determinism (including the process-pool boundary), subprocess analysis aggregation, session-history restoration, multi-query fan-out and URL deduplication, and SQLite persistence after history compaction and during shutdown. They do not require a running Ollama server or live external APIs.
+
+---
+
 ## Usage
 
 ### Interactive chat
@@ -248,3 +267,14 @@ All knobs are in `core/config.py`:
 | Isolated / sandboxed code execution | `subprocess` |
 | CPU-bound work (numpy, model inference) | `ProcessPoolExecutor` |
 | Background task (non-blocking) | `asyncio.create_task()` |
+
+
+## Citation and Evidence Checks
+
+The synthesis stage receives retrieved articles with stable source IDs (`[S1]`, `[S2]`, etc.) and is instructed to cite factual claims inline using only those IDs. The final response includes a bibliography containing the exact retrieved article titles, source names, and URLs.
+
+A deterministic citation audit checks that referenced IDs exist in the current source set and flags substantive answer sentences without citations or with unknown IDs. This validates citation-reference integrity and coverage only; it does **not** prove semantic entailment between a claim and its cited article.
+
+A second LLM-assisted review pass splits the answer into factual claims and labels each as **supported**, **unsupported**, or **uncertain** against the retrieved source text. A supported assessment must include a verbatim evidence excerpt; the parser checks that the excerpt occurs in one of the cited source texts and downgrades the assessment to uncertain if the source ID or exact excerpt is missing or invalid. This checks quote provenance, not semantic entailment: a real excerpt may still fail to support the full claim. If the review call fails or returns malformed output, the answer clearly reports that the review is unavailable. This pass uses the same local model as synthesis, so it is a review signal, not independent fact-checking; the model can still miss contradictions or overstate support.
+
+The deterministic citation and claim-review parsers are covered by offline unit tests and do not require Ollama or live external APIs. The end-to-end review pass does require a working Ollama model and adds one additional model inference.

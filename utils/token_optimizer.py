@@ -14,11 +14,10 @@ Concurrency:
   - No blocking of the event loop at any point.
 """
 
-import asyncio
 from typing import TYPE_CHECKING
 
 from core.config import config
-from core.models import ConversationState, Message
+from core.models import ConversationState
 
 if TYPE_CHECKING:
     from langchain_ollama import ChatOllama
@@ -47,13 +46,13 @@ async def maybe_summarize(
     if not to_compress:
         return False
 
-    print(f"\n  [TOKEN OPT] Summarizing {len(to_compress)} messages "
-          f"(keeping last {keep} verbatim)...")
+    print(
+        f"\n  [TOKEN OPT] Summarizing {len(to_compress)} messages "
+        f"(keeping last {keep} verbatim)..."
+    )
 
     # Format the old messages for the LLM
-    history_text = "\n".join(
-        f"{m.role.upper()}: {m.content}" for m in to_compress
-    )
+    history_text = "\n".join(f"{m.role.upper()}: {m.content}" for m in to_compress)
 
     # Prepend existing summary if we have one
     if state.summary:
@@ -65,13 +64,15 @@ async def maybe_summarize(
     from langchain_core.messages import HumanMessage, SystemMessage
 
     prompt = [
-        SystemMessage(content=(
-            "You are a conversation summarizer. "
-            "Produce a concise but complete summary of the conversation below. "
-            "Preserve key facts, decisions, and context. "
-            "Write in third person, past tense. "
-            "Maximum 150 words."
-        )),
+        SystemMessage(
+            content=(
+                "You are a conversation summarizer. "
+                "Produce a concise but complete summary of the conversation below. "
+                "Preserve key facts, decisions, and context. "
+                "Write in third person, past tense. "
+                "Maximum 150 words."
+            )
+        ),
         HumanMessage(content=history_text),
     ]
 
@@ -86,13 +87,11 @@ async def maybe_summarize(
     state.summary = new_summary
     state.messages = list(to_keep)
 
-    print(f"  [TOKEN OPT] Done — history compressed to summary + "
-          f"{len(state.messages)} recent messages")
+    print(
+        f"  [TOKEN OPT] Done — history compressed to summary + "
+        f"{len(state.messages)} recent messages"
+    )
     print(f"  [TOKEN OPT] Summary: {new_summary[:120]}...")
-
-    # Fire-and-forget DB sync (threading handled inside memory_agent)
-    from agents.threaded_memory.memory_agent import save_state
-    asyncio.create_task(save_state(state))
 
     return True
 
