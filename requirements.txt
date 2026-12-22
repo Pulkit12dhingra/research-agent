@@ -1,5 +1,5 @@
 # Core async HTTP + trusted CA bundle
-aiohttp>=3.9.0
+aiohttp>=3.14.5
 certifi>=2024.2.2
 
 # LangChain + Ollama
