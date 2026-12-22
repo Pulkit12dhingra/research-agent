@@ -4,7 +4,7 @@ certifi>=2024.2.2
 
 # LangChain + Ollama
 langchain-core>=0.2.0
-langchain-ollama>=0.1.0
+langchain-ollama>=1.2.0
 
 # Numerical / embeddings
 numpy>=1.26.0
